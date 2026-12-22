@@ -1,0 +1,21 @@
+{
+  "date": "2026-12-22",
+  "gameVersion": "0.98a-RC8",
+  "artifact": "io.github.nanoforged:paragon:0.98a-RC8+build.1:obf-named-intermediary-fallback",
+  "intermediaryArtifact": "io.github.nanoforged:intermediary:0.98a-RC8+build.1",
+  "readableSha256": "089A45992D870702B8F75D283BA4156F88854CE7314163B83C91B0F4076A034E",
+  "source": "mappings/mappings.tiny",
+  "sourceNamespace": "obf",
+  "targetNamespace": "named",
+  "fallback": "intermediary",
+  "sha256": "B08055D03707511BF146F847680E2C4CFF0C60E9A52349D2FB4FDBDE4F0224C8",
+  "stableTableSha256": "A3F1F4CEEBD549ED815CC90E16ACEC427302EA3F2BC2EAA31D374935BC5BE161",
+  "inputs": {
+    "starfarer_obf.jar": "5DD222B9E266D2AC2D63B3DAD4983EB05CAAF5A247D7DFB82AAEBA47EA774CC8",
+    "fs.common_obf.jar": "5A26D047BAEFC6DCD763121A17D170E3B864BFB19A83D11F645BA8BE49F1641B",
+    "fs.sound_obf.jar": "D70E2760C9785770818607EDD7BE502AC75F7B87F8AF5770C178A8D723C96DAB",
+    "starfarer.api.jar": "A7BA18F3476FFE704729BD0A7A47443F035FEA98A32AC2930EAE8B391D013C2A"
+  },
+  "exportSha256": "9ADAF8332BD3E317CF028CF5904AF954053DC3D1FEE23242F9090B25BF5AE90C",
+  "adjustments": ["Removed SourceSector counter and migration metadata from the Tiny header."]
+}

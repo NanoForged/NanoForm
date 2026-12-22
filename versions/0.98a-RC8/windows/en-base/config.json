@@ -1,0 +1,86 @@
+{
+  "spec": 1,
+  "version": "0.98a-RC8",
+  "official": false,
+  "java_target": 17,
+  "encoding": "UTF-8",
+
+  "data": {
+    "mappings": "mappings-named.tiny"
+  },
+
+  "steps": {
+    "main": [
+      { "type": "mergeJars", "input": "{starfarer_obf}", "common": "{fs_common_obf}", "sound": "{fs_sound_obf}" },
+      { "type": "remap", "input": "{mergeJarsOutput}" },
+      { "type": "mergeJars", "name": "normalize", "input": "{remapOutput}" },
+      { "type": "decompile", "input": "{normalizeOutput}" },
+      { "type": "recompile", "sources": "{decompileOutput}" },
+      { "type": "mergeWithSources", "classes": "{recompileOutput}", "sources": "{decompileOutput}" }
+    ]
+  },
+
+  "functions": {
+    "remap": {
+      "classpath": [
+        "net.fabricmc:tiny-remapper:0.14.0",
+        "net.fabricmc:mapping-io:0.8.0",
+        "org.ow2.asm:asm:9.10.1",
+        "org.ow2.asm:asm-commons:9.10.1",
+        "org.ow2.asm:asm-tree:9.10.1",
+        "org.ow2.asm:asm-analysis:9.10.1",
+        "org.ow2.asm:asm-util:9.10.1"
+      ],
+      "main_class": "net.fabricmc.tinyremapper.Main",
+      "jvmargs": ["-Xmx4G"],
+      "args": [
+        "{input}", "{output}", "{mappings}", "obf", "named",
+        "{starfarer_api}",
+        "--propagateBridges=disabled", "--renameInvalidLocals", "--rebuildSourceFilenames",
+        "--inferNameFromSameLvIndex"
+      ]
+    },
+    "decompile": {
+      "classpath": [
+        "org.vineflower:vineflower:1.12.0",
+        "io.github.nanoforged:vineflower-sourcefix:0.1.0-SNAPSHOT"
+      ],
+      "main_class": "org.jetbrains.java.decompiler.main.decompiler.ConsoleDecompiler",
+      "args": [
+        "--decompile-inner",
+        "--remove-bridge",
+        "--decompile-generics",
+        "--include-runtime=current",
+        "--pattern-matching=false",
+        "--decompile-switch-expressions=false",
+        "--verify-merges=true",
+        "--override-annotation=false",
+        "--ascii-strings",
+        "--remove-synthetic=false",
+        "--variable-renaming=jad",
+        "--ignore-invalid-bytecode",
+        "--bytecode-source-mapping",
+        "--dump-code-lines",
+        "--indent-string=    ",
+        "--log-level=WARN",
+        "-cfg", "{listLibrariesOutput}",
+        "{input}",
+        "{output}"
+      ],
+      "jvmargs": ["-Xmx4G"]
+    }
+  },
+
+  "libraries": {
+    "main": ["org.l33tlabs.twl:pngdecoder:1.0"]
+  },
+
+  "results": {
+    "main": {
+      "namedJar": "normalize.output",
+      "sources": "decompile.output",
+      "gameJar": "recompile.output",
+      "gameJarWithSources": "mergeWithSources.output"
+    }
+  }
+}

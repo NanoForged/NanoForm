@@ -1,0 +1,8 @@
+rootProject.name = 'NanoForm'
+
+fileTree('versions') { include '**/config.json' }.files.sort().each { config ->
+    def relative = rootDir.toPath().resolve('versions').relativize(config.parentFile.toPath())
+    def name = relative.iterator().collect { it.toString() }.join('-')
+    include name
+    project(":${name}").projectDir = config.parentFile
+}

@@ -1,0 +1,364 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import java.security.MessageDigest
+import java.nio.file.Files
+import java.util.zip.ZipFile
+import javax.inject.Inject
+import org.gradle.api.component.SoftwareComponentFactory
+import org.gradle.api.attributes.Usage
+import org.gradle.api.attributes.java.TargetJvmVersion
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.*
+
+plugins { id 'base' }
+
+def onJitPack = providers.environmentVariable('JITPACK').getOrElse('false') == 'true'
+def recipeGroup = providers.gradleProperty('publicationGroup')
+if (!recipeGroup.isPresent() && onJitPack) {
+    recipeGroup = providers.environmentVariable('GROUP').zip(providers.environmentVariable('ARTIFACT')) { g, a -> "${g}.${a}" }
+}
+def recipeVersion = providers.gradleProperty('publicationVersion')
+if (!recipeVersion.isPresent() && onJitPack) recipeVersion = providers.environmentVariable('VERSION')
+def moduleNames = onJitPack || providers.gradleProperty('recipeModuleNames').getOrElse('false') == 'true'
+def sourcefixArtifact = providers.gradleProperty('sourcefixArtifact')
+if (onJitPack && !sourcefixArtifact.isPresent()) {
+    throw new GradleException('JitPack requires sourcefixArtifact=<published vineflower-sourcefix GAV> in gradle.properties.')
+}
+
+abstract class RecipeComponentFactory {
+    @Inject abstract SoftwareComponentFactory getComponentFactory()
+}
+
+@CacheableTask
+abstract class GenerateRecipeConfig extends DefaultTask {
+    @Input abstract Property<String> getContent()
+    @OutputFile abstract RegularFileProperty getOutputFile()
+    @TaskAction void generate() {
+        def target = outputFile.get().asFile
+        target.parentFile.mkdirs()
+        target.setText(content.get(), 'UTF-8')
+    }
+}
+
+@CacheableTask
+abstract class VerifyRecipe extends DefaultTask {
+    @InputDirectory @PathSensitive(PathSensitivity.RELATIVE)
+    abstract DirectoryProperty getRecipeDirectory()
+    @Optional @InputFile @PathSensitive(PathSensitivity.NONE)
+    abstract RegularFileProperty getParagonJar()
+    @Optional @InputFile @PathSensitive(PathSensitivity.NONE)
+    abstract RegularFileProperty getIntermediaryJar()
+    @OutputFile abstract RegularFileProperty getPublicMapping()
+    @OutputFile abstract RegularFileProperty getReportFile()
+
+    @TaskAction void verify() {
+        def root = recipeDirectory.get().asFile.toPath().toAbsolutePath().normalize()
+        def config = new JsonSlurper().parse(root.resolve('config.json').toFile())
+        def metadata = new Properties()
+        root.resolve('recipe.properties').toFile().withInputStream { metadata.load(it) }
+        if (config.spec != 1 || config.version != metadata.gameVersion) {
+            throw new GradleException('Recipe spec or game version does not match recipe.properties')
+        }
+        config.data.each { id, relative ->
+            def path = root.resolve(relative).normalize()
+            if (!path.startsWith(root) || path == root || !java.nio.file.Files.exists(path)) {
+                throw new GradleException("Missing or unsafe recipe data ${id}: ${relative}")
+            }
+        }
+        def mappings = root.resolve(config.data.mappings).toFile()
+        def snapshot = mappings.bytes
+        def lines = new String(snapshot, 'UTF-8').readLines()
+        if (!lines || lines.first() != 'tiny\t2\t0\tobf\tnamed') {
+            throw new GradleException('Expected Tiny v2 obf -> named mappings')
+        }
+        if (lines.any { it.startsWith('\tsourcesector-') }) {
+            throw new GradleException('Remove SourceSector metadata from the public mapping snapshot')
+        }
+        def entryPoints = lines.findAll { it.startsWith('\tm\t([Ljava/lang/String;)V\tmain\t') }
+        if (entryPoints.isEmpty() || entryPoints.any { it.tokenize('\t').last() != 'main' }) {
+            throw new GradleException('Original JVM main(String[]) entry-point names must be preserved')
+        }
+        def provenance = new JsonSlurper().parse(root.resolve('mappings-provenance.json').toFile())
+        def digest = HexFormat.of().formatHex(MessageDigest.getInstance('SHA-256').digest(snapshot))
+        if (!digest.equalsIgnoreCase(provenance.sha256)) throw new GradleException('Mapping provenance SHA-256 mismatch')
+        if (provenance.gameVersion && provenance.gameVersion != config.version) {
+            throw new GradleException('Mapping provenance does not match the game version')
+        }
+        if (intermediaryJar.isPresent()) {
+            new ZipFile(intermediaryJar.get().asFile).withCloseable { zip ->
+                VerifyRecipe.verifyTable(zip, 'mappings.tiny', provenance.stableTableSha256, 'Intermediary')
+                VerifyRecipe.verifyTable(zip, 'mappings.tiny.readable', provenance.readableSha256, 'Intermediary')
+            }
+        }
+        def selected = snapshot
+        if (paragonJar.isPresent()) {
+            def export = new ZipFile(paragonJar.get().asFile).withCloseable { zip ->
+                VerifyRecipe.verifyTable(zip, 'mappings.tiny', provenance.exportSha256 ?: provenance.sha256, 'Paragon')
+            }
+            // Keep the declaration bytes and standard Tiny metadata. The private
+            // ID allocator and migration history belong to the upstream build.
+            selected = new String(export, 'UTF-8').replaceAll('(?m)^\tsourcesector-[^\r\n]*\r?\n', '').getBytes('UTF-8')
+            if (!Arrays.equals(selected, snapshot)) {
+                throw new GradleException("Packaged mappings differ from the pinned SHA-256 for ${provenance.artifact}")
+            }
+        }
+        def builtin = ['mergeJars', 'strip', 'inject', 'patch', 'transformSources', 'recompile', 'mergeWithSources']
+        config.steps.each { dist, steps ->
+            steps.each { step ->
+                if (!builtin.contains(step.type) && !config.functions.containsKey(step.type)) {
+                    throw new GradleException("Unknown recipe step ${step.type} for ${dist}")
+                }
+            }
+            ['sources', 'gameJar', 'gameJarWithSources'].each { result ->
+                if (!config.results[dist]?.containsKey(result)) throw new GradleException("Missing ${dist} result ${result}")
+            }
+        }
+        publicMapping.get().asFile.bytes = selected
+        def report = reportFile.get().asFile
+        report.parentFile.mkdirs()
+        report.text = JsonOutput.prettyPrint(JsonOutput.toJson([
+            gameVersion: config.version, platform: metadata.platform,
+            language: metadata.language, variant: metadata.variant,
+            mappingsSha256: digest, distributions: config.steps.keySet(),
+            verifiedIntermediary: intermediaryJar.isPresent() ? provenance.intermediaryArtifact : null
+        ])) + '\n'
+    }
+
+    private static byte[] verifyTable(ZipFile zip, String name, String expected, String module) {
+        def entry = zip.getEntry("mappings/${name}")
+        if (entry == null) throw new GradleException("Missing mapping entry: ${name}")
+        def data = zip.getInputStream(entry).withCloseable { it.bytes }
+        def actual = HexFormat.of().formatHex(MessageDigest.getInstance('SHA-256').digest(data))
+        if (!actual.equalsIgnoreCase(expected)) {
+            throw new GradleException("${module} SHA-256 mismatch for ${name}")
+        }
+        return data
+    }
+}
+
+@CacheableTask
+abstract class VerifyRecipeArchive extends DefaultTask {
+    @InputFile @PathSensitive(PathSensitivity.NONE)
+    abstract RegularFileProperty getArchiveFile()
+    @InputDirectory @PathSensitive(PathSensitivity.RELATIVE)
+    abstract DirectoryProperty getRecipeDirectory()
+    @OutputFile abstract RegularFileProperty getReportFile()
+
+    @TaskAction void verify() {
+        def root = recipeDirectory.get().asFile.toPath().toAbsolutePath().normalize()
+        def checked = new LinkedHashSet<String>()
+        new ZipFile(archiveFile.get().asFile).withCloseable { zip ->
+            ['config.json', 'recipe.properties', 'mappings-provenance.json'].each { name ->
+                if (zip.getEntry(name) == null) throw new GradleException("Missing packaged recipe file: ${name}")
+            }
+            def config = zip.getInputStream(zip.getEntry('config.json')).withCloseable {
+                new JsonSlurper().parse(it, 'UTF-8')
+            }
+            def provenance = new JsonSlurper().parse(root.resolve('mappings-provenance.json').toFile())
+            config.data.each { id, relative ->
+                def path = root.resolve(relative).normalize()
+                if (!path.startsWith(root) || path == root || !Files.exists(path))
+                    throw new GradleException("Missing or unsafe packaged recipe data ${id}: ${relative}")
+                def paths = Files.isDirectory(path)
+                        ? Files.walk(path).withCloseable { stream -> stream.toList() } : [path]
+                paths.each { input ->
+                    def name = root.relativize(input).toString().replace('\\', '/')
+                    if (Files.isDirectory(input)) name += '/'
+                    if (zip.getEntry(name) == null)
+                        throw new GradleException("Missing packaged recipe data ${id}: ${name}")
+                    if (id == 'mappings') {
+                        def digest = zip.getInputStream(zip.getEntry(name)).withCloseable {
+                            HexFormat.of().formatHex(MessageDigest.getInstance('SHA-256').digest(it.bytes))
+                        }
+                        if (!digest.equalsIgnoreCase(provenance.sha256)) {
+                            throw new GradleException("Packaged mappings differ from the pinned SHA-256 for ${provenance.artifact}")
+                        }
+                    }
+                    checked.add(name)
+                }
+            }
+        }
+        def report = reportFile.get().asFile
+        report.parentFile.mkdirs()
+        report.text = JsonOutput.prettyPrint(JsonOutput.toJson([dataEntries: checked.sort()])) + '\n'
+    }
+}
+
+def publishedCoordinates = new LinkedHashSet<String>()
+subprojects {
+    apply plugin: 'base'
+    apply plugin: 'maven-publish'
+    layout.buildDirectory = rootProject.layout.buildDirectory.dir("recipes/${name}")
+
+    def metadata = new Properties()
+    file('recipe.properties').withInputStream { metadata.load(it) }
+    ['gameVersion', 'platform', 'language', 'variant', 'revision'].each { key ->
+        if (!metadata.getProperty(key)?.matches('[A-Za-z0-9_.-]+')) {
+            throw new GradleException("Missing or invalid recipe metadata ${key} in ${projectDir}")
+        }
+    }
+    def config = new JsonSlurper().parse(file('config.json'))
+    def provenance = new JsonSlurper().parse(file('mappings-provenance.json'))
+    def mappingRepo = providers.gradleProperty('mappingRepository')
+    def useSnapshot = providers.gradleProperty('useRecipeSnapshot').map { it.toBoolean() }
+            .getOrElse(!mappingRepo.isPresent())
+    def exportJar
+    def baselineJar
+    if (!useSnapshot) {
+        if (!provenance.artifact) {
+            throw new GradleException("Missing Paragon coordinate in ${name}/mappings-provenance.json")
+        }
+        if ((provenance.stableTableSha256 || provenance.readableSha256) && !provenance.intermediaryArtifact) {
+            throw new GradleException("Missing Intermediary coordinate in ${name}/mappings-provenance.json")
+        }
+        repositories {
+            if (mappingRepo.isPresent()) {
+                maven { url = uri(mappingRepo.get()) }
+            } else {
+                mavenLocal()
+                maven { url = 'https://maven.c0d3.top/releases/' }
+            }
+        }
+        def resolveJar = { String coordinate ->
+            def artifact = configurations.detachedConfiguration(dependencies.create(coordinate))
+            artifact.transitive = false
+            layout.file(artifact.elements.map { it.first().asFile })
+        }
+        exportJar = resolveJar(provenance.artifact)
+        if (provenance.intermediaryArtifact) {
+            baselineJar = resolveJar(provenance.intermediaryArtifact)
+        }
+    }
+    group = recipeGroup.getOrElse('io.github.nanoforged')
+    def profile = metadata.language == 'en' && metadata.variant == 'base'
+            ? '' : "-${metadata.language}-${metadata.variant}"
+    version = recipeVersion.getOrElse("${metadata.gameVersion}-${metadata.platform}${profile}-${metadata.revision}".toString())
+    def artifactName = moduleNames ? name : 'starsector-nanoform'
+    if (sourcefixArtifact.isPresent()) {
+        config.functions.values().each { function ->
+            if (function.classpath) function.classpath = function.classpath.collect { coordinate ->
+                coordinate.startsWith('io.github.nanoforged:vineflower-sourcefix:')
+                        ? sourcefixArtifact.get() : coordinate
+            }
+        }
+    }
+    def baseCoordinate = "${group}:${artifactName}:${version}"
+    if (!publishedCoordinates.add(baseCoordinate)) {
+        throw new GradleException("Duplicate recipe publication ${baseCoordinate}")
+    }
+    def recipeComponent = objects.newInstance(RecipeComponentFactory).componentFactory.adhoc('nanoform')
+    components.add(recipeComponent)
+    def verify = tasks.register('verifyRecipe', VerifyRecipe) {
+        recipeDirectory = layout.projectDirectory
+        if (exportJar != null) paragonJar.set(exportJar)
+        if (baselineJar != null) intermediaryJar.set(baselineJar)
+        publicMapping = layout.buildDirectory.file('generated/mappings.tiny')
+        reportFile = layout.buildDirectory.file('reports/recipe.json')
+    }
+    def generatedConfig = tasks.register('generateRecipeConfig', GenerateRecipeConfig) {
+        content = sourcefixArtifact.isPresent()
+                ? JsonOutput.prettyPrint(JsonOutput.toJson(config)) + '\n' : file('config.json').getText('UTF-8')
+        outputFile = layout.buildDirectory.file('generated/config.json')
+    }
+    def recipeZip = tasks.register('packageRecipe', Zip) {
+        dependsOn verify
+        from(layout.projectDirectory) {
+            exclude 'config.json'
+            include 'mappings-provenance.json', 'recipe.properties'
+            config.data.each { id, relative ->
+                def normalized = projectDir.toPath().toAbsolutePath().normalize()
+                        .relativize(file(relative).toPath().toAbsolutePath().normalize()).toString().replace('\\', '/')
+                if (id == 'mappings') {
+                    exclude normalized
+                } else {
+                    include normalized, "${normalized}/**"
+                }
+            }
+        }
+        def mappingPath = config.data.mappings
+        from(verify.flatMap { it.publicMapping }) {
+            eachFile { it.path = mappingPath }
+        }
+        from(generatedConfig)
+        archiveFileName = "${artifactName}-${version}.zip"
+        destinationDirectory = layout.buildDirectory.dir('distributions')
+        preserveFileTimestamps = false
+        reproducibleFileOrder = true
+        duplicatesStrategy = DuplicatesStrategy.FAIL
+    }
+    def verifyArchive = tasks.register('verifyPackagedRecipe', VerifyRecipeArchive) {
+        archiveFile = recipeZip.flatMap { it.archiveFile }
+        recipeDirectory = layout.projectDirectory
+        reportFile = layout.buildDirectory.file('reports/packaged-recipe.json')
+    }
+    recipeZip.configure { finalizedBy verifyArchive }
+    def data = configurations.create('recipeData') {
+        canBeResolved = false
+        canBeConsumed = true
+        outgoing.capability(baseCoordinate)
+        outgoing.artifact(recipeZip) { builtBy verifyArchive }
+        attributes.attribute(TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE, config.java_target as Integer)
+    }
+    recipeComponent.addVariantsFromConfiguration(data) {}
+    def libraries = configurations.create('recipeLibraries') {
+        canBeResolved = false
+        canBeConsumed = false
+    }
+    (config.libraries.main ?: []).each { dependencies.add(libraries.name, it) }
+    ['Api': Usage.JAVA_API, 'Runtime': Usage.JAVA_RUNTIME].each { kind, usage ->
+        def variant = configurations.create("recipe${kind}Elements") {
+            canBeResolved = false
+            canBeConsumed = true
+            extendsFrom libraries
+            outgoing.capability("${group}:${artifactName}-dependencies:${version}")
+            attributes.attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage, usage))
+            attributes.attribute(TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE, config.java_target as Integer)
+        }
+        recipeComponent.addVariantsFromConfiguration(variant) { mapToMavenScope(kind == 'Api' ? 'compile' : 'runtime') }
+    }
+    def tools = configurations.create('recipeTools') {
+        canBeResolved = false
+        canBeConsumed = true
+        outgoing.capability("${group}:${artifactName}-tools:${version}")
+        attributes.attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage, Usage.JAVA_RUNTIME))
+    }
+    def toolCoordinates = new LinkedHashSet<String>()
+    config.functions.values().each { function ->
+        if (function.version) toolCoordinates.add(function.version)
+        if (function.classpath) toolCoordinates.addAll(function.classpath)
+    }
+    toolCoordinates.addAll(metadata.runtimeTools.split(',').findAll { !it.isBlank() })
+    toolCoordinates.each { coordinate ->
+        dependencies.add(tools.name, coordinate) { transitive = false }
+    }
+    recipeComponent.addVariantsFromConfiguration(tools) { mapToOptional() }
+    publishing {
+        publications {
+            recipe(MavenPublication) {
+                artifactId = artifactName
+                from recipeComponent
+                // SDG consumes capabilities from Gradle module metadata.
+                ['recipeApiElements', 'recipeRuntimeElements', 'recipeTools'].each {
+                    suppressPomMetadataWarningsFor(it)
+                }
+                pom {
+                    name = 'NanoForm'
+                    description = "Recompilable Starsector ${metadata.gameVersion} / ${metadata.platform} / ${metadata.language} ${metadata.variant}"
+                }
+            }
+        }
+        def publishUrl = providers.gradleProperty('verificationRepository').orElse(providers.gradleProperty('nanoFormPublishUrl'))
+        if (publishUrl.isPresent()) {
+            repositories {
+                maven {
+                    name = 'nanoForm'
+                    url = uri(publishUrl.get())
+                }
+            }
+        }
+    }
+    tasks.named('check') { dependsOn verifyArchive }
+    tasks.named('assemble') { dependsOn verifyArchive }
+}

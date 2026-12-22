@@ -199,7 +199,8 @@ subprojects {
             throw new GradleException("Missing or invalid recipe metadata ${key} in ${projectDir}")
         }
     }
-    def config = new JsonSlurper().parse(file('config.json'))
+    def configText = file('config.json').getText('UTF-8')
+    def config = new JsonSlurper().parseText(configText)
     def provenance = new JsonSlurper().parse(file('mappings-provenance.json'))
     def mappingRepo = providers.gradleProperty('mappingRepository')
     def useSnapshot = providers.gradleProperty('useRecipeSnapshot').map { it.toBoolean() }
@@ -237,12 +238,18 @@ subprojects {
     version = recipeVersion.getOrElse("${metadata.gameVersion}-${metadata.platform}${profile}-${metadata.revision}".toString())
     def artifactName = moduleNames ? name : 'starsector-nanoform'
     if (sourcefixArtifact.isPresent()) {
+        def requested = sourcefixArtifact.get()
+        def changed = false
         config.functions.values().each { function ->
             if (function.classpath) function.classpath = function.classpath.collect { coordinate ->
-                coordinate.startsWith('io.github.nanoforged:vineflower-sourcefix:')
-                        ? sourcefixArtifact.get() : coordinate
+                if (coordinate.startsWith('io.github.nanoforged:vineflower-sourcefix:') && coordinate != requested) {
+                    changed = true
+                    return requested
+                }
+                return coordinate
             }
         }
+        if (changed) configText = JsonOutput.prettyPrint(JsonOutput.toJson(config)) + '\n'
     }
     def baseCoordinate = "${group}:${artifactName}:${version}"
     if (!publishedCoordinates.add(baseCoordinate)) {
@@ -258,8 +265,7 @@ subprojects {
         reportFile = layout.buildDirectory.file('reports/recipe.json')
     }
     def generatedConfig = tasks.register('generateRecipeConfig', GenerateRecipeConfig) {
-        content = sourcefixArtifact.isPresent()
-                ? JsonOutput.prettyPrint(JsonOutput.toJson(config)) + '\n' : file('config.json').getText('UTF-8')
+        content = configText
         outputFile = layout.buildDirectory.file('generated/config.json')
     }
     def recipeZip = tasks.register('packageRecipe', Zip) {

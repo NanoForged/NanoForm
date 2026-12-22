@@ -13,4 +13,6 @@ jobs:
           distribution: temurin
           java-version: '21'
       - run: ./gradlew build --stacktrace
+      - name: Record recipe checksums
+        run: sha256sum build/recipes/*/distributions/*.zip
       - run: python3 tests/packaging_regression.py

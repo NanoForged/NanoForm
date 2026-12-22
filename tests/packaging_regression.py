@@ -110,6 +110,27 @@ class PackagingRegression(unittest.TestCase):
         output = self.run_gradle("packageRecipe", succeeds=False)
         self.assertIn("Missing packaged recipe data settings: extra/settings.json", output)
 
+    def test_sourcefix_override_only_rewrites_a_different_coordinate(self):
+        original = "io.github.nanoforged:vineflower-sourcefix:1.0"
+        replacement = "io.github.nanoforged:vineflower-sourcefix:1.1"
+        self.config["functions"]["decompile"] = {"classpath": [original]}
+        self.save_config()
+        self.run_gradle("packageRecipe")
+        package = next((self.project / "build").rglob("starsector-nanoform-*.zip"))
+        expected = package.read_bytes()
+        self.run_gradle("packageRecipe", "-PsourcefixArtifact=" + original)
+        self.assertEqual(expected, package.read_bytes())
+
+        repository = self.project / "publication"
+        self.run_gradle("publish", "-PsourcefixArtifact=" + replacement,
+                        "-PnanoFormPublishUrl=" + repository.as_uri())
+        with zipfile.ZipFile(next(repository.rglob("*.zip"))) as archive:
+            packaged = json.loads(archive.read("config.json"))
+            self.assertEqual([replacement], packaged["functions"]["decompile"]["classpath"])
+        module = json.loads(next(repository.rglob("*.module")).read_text("utf-8"))
+        tools = next(variant for variant in module["variants"] if variant["name"] == "recipeTools")
+        self.assertEqual(["1.1"], [dep["version"]["requires"] for dep in tools["dependencies"]])
+
     def test_both_publication_paths_require_the_archive_check(self):
         self.exclude_declared_file()
         repository = self.project / "publication"
